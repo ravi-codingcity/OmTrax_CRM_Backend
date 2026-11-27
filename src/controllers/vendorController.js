@@ -8,10 +8,19 @@ const {
     isFinanceUser, isPurchaseUser, isAdminLevel, isOperationsUser,
     PURCHASE_ROLES, FINANCE_ROLES, OPERATIONS_ROLES,
     isValidKycType, DEFAULT_KYC_TYPE, kycTypesForUser, canAccessKycType,
-    kycScopeForRequest, kycTypeQuery,
+    kycScopeForRequest, kycTypeQuery, canManageVendorCode,
 } = require('../utils/department');
 
 const { withSignedDocuments } = require('../services/kycService');
+
+// Vendor Codes are for Finance, admin and director only, and `select: false`
+// on the model, so a query returns them only when asked. These ask on behalf of
+// such a user, and otherwise leave the query alone — no other role's response
+// carries a code.
+const VENDOR_CODE_FIELDS = '+vendorCode +vendorCodeAssignedAt +vendorCodeAssignedByName';
+const withVendorCode = (query, user, fields = VENDOR_CODE_FIELDS) =>
+    (canManageVendorCode(user) ? query.select(fields) : query);
+const safeFor = (user) => ({ vendorCode: canManageVendorCode(user) });
 const { TOKEN_TTL_DAYS, correctionFieldsFor, MAX_CORRECTION_TEXT } = require('../constants/kycConstants');
 
 // Generating a full KYC link while a correction is open replaces the
@@ -318,6 +327,8 @@ exports.getVendors = async (req, res) => {
             filter.$or = [
                 { vendorName: rx }, { companyName: rx }, { contactPerson: rx },
                 { email: rx }, { phone: rx }, { gstNumber: rx }, { panNumber: rx },
+                // Those who may see Vendor Codes may also search by them
+                ...(canManageVendorCode(req.user) ? [{ vendorCode: rx }] : []),
             ];
         }
 
@@ -325,18 +336,18 @@ exports.getVendors = async (req, res) => {
         const limitNum = parseInt(limit, 10);
 
         const [vendors, total] = await Promise.all([
-            Vendor.find(filter)
+            withVendorCode(Vendor.find(filter)
                 .populate('createdBy', 'name username')
                 .populate('financeReview.reviewedBy', 'name username')
                 .sort({ createdAt: -1 })
                 .skip((pageNum - 1) * limitNum)
-                .limit(limitNum),
+                .limit(limitNum), req.user, '+vendorCode'),
             Vendor.countDocuments(filter),
         ]);
 
         res.status(200).json({
             success: true,
-            data: vendors.map((v) => v.toSafeJSON()),
+            data: vendors.map((v) => v.toSafeJSON(safeFor(req.user))),
             pagination: { currentPage: pageNum, totalPages: Math.ceil(total / limitNum), totalRecords: total },
         });
     } catch (error) {
@@ -357,7 +368,7 @@ exports.getVendorStats = async (req, res) => {
         const base = Object.assign({ isActive: true }, kycTypeQuery(kycScopeForRequest(req)));
 
         const [byStatus, bySource, byType, total, recentSubmitted, recentReviewed,
-            byService, byMaterial, byLocation, byCompanySize, vehicleStats] = await Promise.all([
+            byService, byMaterial, byLocation, byCompanySize, vehicleStats, resubmitted, pendingExpired] = await Promise.all([
             Vendor.aggregate([{ $match: base }, { $group: { _id: '$kycStatus', count: { $sum: 1 } } }]),
             Vendor.aggregate([{ $match: base }, { $group: { _id: '$kycSource', count: { $sum: 1 } } }]),
             Vendor.aggregate([{ $match: base }, { $group: { _id: '$kycType', count: { $sum: 1 } } }]),
@@ -398,6 +409,13 @@ exports.getVendorStats = async (req, res) => {
                 { $match: { ...base, numberOfVehicles: { $gt: 0 } } },
                 { $group: { _id: null, fleet: { $sum: '$numberOfVehicles' }, vendors: { $sum: 1 } } },
             ]),
+            // Back with Finance after at least one correction round
+            Vendor.countDocuments({
+                ...base, kycStatus: { $in: ['submitted', 'under_review'] }, 'kycCorrections.0': { $exists: true },
+            }),
+            // Of the links still waiting for the vendor, those that have expired:
+            // the vendor can no longer submit until a new link is generated
+            Vendor.countDocuments({ ...base, kycStatus: 'sent', kycTokenExpiresAt: { $lte: new Date() } }),
         ]);
 
         const statusCounts = {
@@ -405,6 +423,18 @@ exports.getVendorStats = async (req, res) => {
             correction_required: 0, correction_sent: 0,
         };
         byStatus.forEach((s) => { if (s._id) statusCounts[s._id] = s.count; });
+
+        // Every record falls in exactly one bucket, so the buckets always add
+        // up to `total`. Dashboards built from them cannot lose records — not
+        // even if a status is added later, which would land in `other`.
+        const BUCKET_OF = {
+            not_sent: 'awaitingVendor', sent: 'awaitingVendor',
+            submitted: 'withFinance', under_review: 'withFinance',
+            correction_required: 'sentBackForCorrection', correction_sent: 'sentBackForCorrection',
+            approved: 'approved', rejected: 'rejected',
+        };
+        const buckets = { awaitingVendor: 0, withFinance: 0, sentBackForCorrection: 0, approved: 0, rejected: 0, other: 0 };
+        byStatus.forEach((s) => { buckets[BUCKET_OF[s._id] || 'other'] += s.count; });
 
         const sourceCounts = { purchase: 0, finance: 0, operations: 0 };
         bySource.forEach((s) => { if (s._id) sourceCounts[s._id] = s.count; });
@@ -436,6 +466,10 @@ exports.getVendorStats = async (req, res) => {
                 awaitingReview: statusCounts.submitted + statusCounts.under_review,
                 // Sent back by Finance, not yet resubmitted by the vendor
                 awaitingCorrection: statusCounts.correction_required + statusCounts.correction_sent,
+                // Of those awaiting review, the ones resubmitted after a correction
+                resubmittedAfterCorrection: resubmitted,
+                pendingExpired,
+                buckets,
                 bySource: sourceCounts,
                 byType: typeCounts,
                 recentSubmitted,
@@ -464,10 +498,10 @@ exports.getVendor = async (req, res) => {
     try {
         if (denyUnlessCanView(req, res)) return;
 
-        const vendor = await Vendor.findById(req.params.id)
+        const vendor = await withVendorCode(Vendor.findById(req.params.id)
             .populate('createdBy', 'name username')
             .populate('financeReview.reviewedBy', 'name username')
-            .populate('kycHistory.byUser', 'name username');
+            .populate('kycHistory.byUser', 'name username'), req.user, `${VENDOR_CODE_FIELDS} +vendorCodeHistory`);
 
         if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
         if (denyUnlessCanAccessKyc(req, res, vendor)) return;
@@ -475,7 +509,7 @@ exports.getVendor = async (req, res) => {
         // Documents come back with short-lived signed view/download URLs. The
         // permission check above is what authorises issuing them — a raw
         // Cloudinary URL on its own will not fetch the file.
-        const safe = withSignedDocuments(vendor);
+        const safe = withSignedDocuments(vendor, safeFor(req.user));
 
         // Whoever can manage the vendor may also retrieve the live link to re-share
         if (canGenerateKycLink(req.user) && vendor.kycToken) {
@@ -718,7 +752,7 @@ exports.startKycReview = async (req, res) => {
             });
         }
 
-        const vendor = await Vendor.findById(req.params.id);
+        const vendor = await withVendorCode(Vendor.findById(req.params.id), req.user);
         if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
         if (vendor.kycStatus !== 'submitted') {
             return res.status(400).json({
@@ -731,7 +765,7 @@ exports.startKycReview = async (req, res) => {
         vendor.logKyc('under_review', req.user, { fromStatus: 'submitted', toStatus: 'under_review' });
         await vendor.save();
 
-        res.status(200).json({ success: true, message: 'KYC moved to Under Review', data: vendor.toSafeJSON() });
+        res.status(200).json({ success: true, message: 'KYC moved to Under Review', data: vendor.toSafeJSON(safeFor(req.user)) });
     } catch (error) {
         console.error('Start KYC review error:', error);
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
@@ -759,7 +793,7 @@ exports.decideKyc = async (req, res) => {
             return res.status(400).json({ success: false, message: 'A reason is required when rejecting a KYC' });
         }
 
-        const vendor = await Vendor.findById(req.params.id);
+        const vendor = await withVendorCode(Vendor.findById(req.params.id), req.user);
         if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
         if (!['submitted', 'under_review'].includes(vendor.kycStatus)) {
             return res.status(400).json({
@@ -804,7 +838,7 @@ exports.decideKyc = async (req, res) => {
         res.status(200).json({
             success: true,
             message: `Vendor KYC ${decision}`,
-            data: vendor.toSafeJSON(),
+            data: vendor.toSafeJSON(safeFor(req.user)),
         });
     } catch (error) {
         console.error('Decide KYC error:', error);
@@ -866,7 +900,7 @@ exports.requestKycCorrection = async (req, res) => {
             return res.status(400).json({ success: false, message: `Keep the remarks under ${MAX_CORRECTION_TEXT} characters` });
         }
 
-        const vendor = await Vendor.findById(req.params.id);
+        const vendor = await withVendorCode(Vendor.findById(req.params.id), req.user);
         if (!vendor || !vendor.isActive) return res.status(404).json({ success: false, message: 'Vendor not found' });
         if (!['submitted', 'under_review'].includes(vendor.kycStatus)) {
             return res.status(400).json({
@@ -912,7 +946,7 @@ exports.requestKycCorrection = async (req, res) => {
         res.status(200).json({
             success: true,
             message: `KYC sent back to the ${departmentLabelOf(vendor)} for correction`,
-            data: vendor.toSafeJSON(),
+            data: vendor.toSafeJSON(safeFor(req.user)),
         });
     } catch (error) {
         console.error('Request KYC correction error:', error);

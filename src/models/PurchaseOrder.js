@@ -72,8 +72,16 @@ const purchaseOrderSchema = new mongoose.Schema({
 
     // Money. Recomputed on every save from the item lines.
     subTotal: { type: Number, default: 0, min: 0 },
+    // GST rate. New orders and changes use PO_GST_RATES; an order saved before
+    // that rule keeps the rate it had.
     taxPercent: { type: Number, default: 0, min: 0 },
     taxAmount: { type: Number, default: 0, min: 0 },
+    // The discount as entered: a percentage of the subtotal. When set, the
+    // rupee amount below is derived from it on every save. Unset on orders
+    // saved before discounts were entered as a percentage — those keep the
+    // fixed amount they were saved with.
+    discountPercent: { type: Number, min: 0, max: 100 },
+    // The discount in rupees
     discount: { type: Number, default: 0, min: 0 },
     totalAmount: { type: Number, default: 0, min: 0 },
 
@@ -131,6 +139,9 @@ purchaseOrderSchema.pre('save', function (next) {
         line.amount = +(((line.quantity || 0) * (line.rate || 0)).toFixed(2));
     });
     this.subTotal = +((this.items || []).reduce((s, l) => s + (l.amount || 0), 0).toFixed(2));
+    if (this.discountPercent != null) {
+        this.discount = +((this.subTotal * this.discountPercent / 100).toFixed(2));
+    }
     const taxable = Math.max(0, this.subTotal - (this.discount || 0));
     this.taxAmount = +((taxable * (this.taxPercent || 0) / 100).toFixed(2));
     this.totalAmount = +((taxable + this.taxAmount).toFixed(2));
@@ -172,4 +183,6 @@ purchaseOrderSchema.methods.logActivity = function (action, actor, note) {
 
 module.exports = mongoose.model('PurchaseOrder', purchaseOrderSchema);
 module.exports.PO_STATUSES = PO_STATUSES;
+// The GST rates a purchase order may be raised or changed at
+module.exports.PO_GST_RATES = [5, 18];
 module.exports.LEGACY_SENT_STATUSES = LEGACY_SENT_STATUSES;

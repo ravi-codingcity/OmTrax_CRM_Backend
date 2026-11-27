@@ -7,8 +7,12 @@ const notificationSchema = new mongoose.Schema({
             'followup', 'reminder', 'new_entry', 'business_new', 'business_update',
             'hr_assignment', 'hr_update',
             // Purchase location-tracking workflow
-            'purchase_receipt_request', 'purchase_received', 'purchase_not_received',
-            'purchase_dispatch', 'purchase_return',
+            // receipt_request now goes to the Warehouse; the others tell the
+            // Purchase creator what the Warehouse confirmed. dispatch/return
+            // are no longer created (stock moves in the Warehouse) but stay
+            // valid so older notifications can still be read.
+            'purchase_receipt_request', 'purchase_received', 'purchase_partially_received',
+            'purchase_not_received', 'purchase_dispatch', 'purchase_return',
             // Vendor KYC workflow (Purchase <-> Finance)
             'vendor_kyc_submitted', 'vendor_kyc_approved', 'vendor_kyc_rejected',
             'vendor_kyc_link_sent',
@@ -93,13 +97,15 @@ const notificationSchema = new mongoose.Schema({
             'purchase_manager', 'warehouse_manager', 'branch_manager',
             'finance_manager', 'accounts_executive', 'director',
             // So an Operations KYC sent back for correction reaches Operations
-            'operations_manager', 'operations_executive', 'all'
+            'operations_manager', 'operations_executive', 'all',
+            // Delivered to forUser only — nobody else who holds the same role
+            'none'
         ],
         default: 'all'
     },
     department: {
         type: String,
-        enum: ['relocation', 'hr', 'purchase', 'finance', 'director', 'operations'],
+        enum: ['relocation', 'hr', 'purchase', 'finance', 'director', 'operations', 'warehouse'],
         default: 'relocation',
         index: true
     },
@@ -166,6 +172,10 @@ notificationSchema.pre('save', function(next) {
             case 'purchase_received':
                 this.title = 'Material Received';
                 this.message = this.message || `Material received: ${this.companyName}`;
+                break;
+            case 'purchase_partially_received':
+                this.title = 'Material Partly Received';
+                this.message = this.message || `Part of the material was received: ${this.companyName}`;
                 break;
             case 'purchase_not_received':
                 this.title = 'Material Not Received';

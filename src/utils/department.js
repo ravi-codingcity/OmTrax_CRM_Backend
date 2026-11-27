@@ -2,19 +2,24 @@
 // requires extending DEPARTMENTS / ROLES_BY_DEPARTMENT and (optionally) the
 // FULL_ACCESS_ROLES list — controllers do not need to change.
 
-const DEPARTMENTS = ['relocation', 'hr', 'purchase', 'finance', 'director', 'operations'];
+const DEPARTMENTS = ['relocation', 'hr', 'purchase', 'finance', 'director', 'operations', 'warehouse'];
 const DEFAULT_DEPARTMENT = 'relocation';
 
 // Roles allowed in each department (admin is shared across departments)
 const ROLES_BY_DEPARTMENT = {
     relocation: ['salesperson', 'manager', 'admin'],
     hr: ['recruiter', 'team_leader', 'admin'],
-    purchase: ['purchase_manager', 'branch_manager', 'warehouse_manager'],
+    // Purchase records purchases only. Its location roles (Warehouse / Branch
+    // Manager) moved to the Warehouse department, which owns all stock.
+    purchase: ['purchase_manager'],
     finance: ['finance_manager', 'accounts_executive'],
     // The Director section has no dedicated roles of its own — only the
     // cross-department Admin and Director roles may enter it.
     director: [],
     operations: ['operations_manager', 'operations_executive'],
+    // Each Warehouse role works the storage location named in the user's
+    // `branch` field (set in User Management).
+    warehouse: ['warehouse_manager', 'branch_manager'],
 };
 
 // Cross-department roles. These are not tied to one department — they may
@@ -65,6 +70,7 @@ const SHARED_DEPARTMENTS = ['purchase', 'finance', 'operations'];
 const PURCHASE_ROLES = ROLES_BY_DEPARTMENT.purchase;
 const FINANCE_ROLES = ROLES_BY_DEPARTMENT.finance;
 const OPERATIONS_ROLES = ROLES_BY_DEPARTMENT.operations;
+const WAREHOUSE_ROLES = ROLES_BY_DEPARTMENT.warehouse;
 
 // The two KYC workflows. A vendor's submission belongs to exactly one of them,
 // recorded on the record as `kycType`. Defined in kycConstants (which owns the
@@ -83,6 +89,11 @@ const isDirector = (user) => user?.role === 'director';
 const isPurchaseUser = (user) => PURCHASE_ROLES.includes(user?.role);
 const isFinanceUser = (user) => FINANCE_ROLES.includes(user?.role);
 const isOperationsUser = (user) => OPERATIONS_ROLES.includes(user?.role);
+// A Warehouse user is a member of the Warehouse department holding a Warehouse
+// role. Both are required: a role alone (e.g. an account not yet moved out of
+// Purchase) does not open the Warehouse.
+const isWarehouseUser = (user) =>
+    user?.department === 'warehouse' && WAREHOUSE_ROLES.includes(user?.role);
 
 // Who may see the shared vendor register at all
 const canViewVendors = (user) =>
@@ -204,6 +215,11 @@ const canManageVendors = canEditVendors;
 // Purchase users — including Purchase Managers — are deliberately excluded.
 const canReviewKyc = (user) => isAdminLevel(user) || isFinanceUser(user);
 
+// Vendor Codes may be seen, assigned and changed by the Finance team, admin and
+// director — nobody else (Purchase, Operations and every other department are
+// refused).
+const canManageVendorCode = (user) => isAdminLevel(user) || isFinanceUser(user);
+
 // Purchase Orders are owned by the Purchase Manager (and administrators).
 const canManagePurchaseOrders = (user) => isAdminLevel(user) || user?.role === 'purchase_manager';
 
@@ -256,6 +272,7 @@ module.exports = {
     PURCHASE_ROLES,
     FINANCE_ROLES,
     OPERATIONS_ROLES,
+    WAREHOUSE_ROLES,
     KYC_TYPES,
     DEFAULT_KYC_TYPE,
     isValidKycType,
@@ -269,6 +286,7 @@ module.exports = {
     isPurchaseUser,
     isFinanceUser,
     isOperationsUser,
+    isWarehouseUser,
     canViewVendors,
     canEditVendors,
     canGenerateKycLink,
@@ -279,6 +297,7 @@ module.exports = {
     kycTypeQuery,
     canManageVendors,
     canReviewKyc,
+    canManageVendorCode,
     canManagePurchaseOrders,
     canManageRateComparisons,
     canApproveRateComparisons,

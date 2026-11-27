@@ -13,7 +13,7 @@ const {
     allowedTypesFor, allowedExtensionsFor, allowedLabelFor,
     DOC_FIELD_TO_TYPE, OTHER_SERVICES, URP_VALUE, isUrp, requiredDocumentsFor,
     GST_RX, PAN_RX, IFSC_RX, EMAIL_RX, PHONE_RX,
-    isIndianState, COMPANY_SIZES, MAX_OTHER_STATE_GST, documentsForType,
+    isIndianState, ALL_INDIA, isAllIndia, COMPANY_SIZES, MAX_OTHER_STATE_GST, documentsForType,
     MAX_SERVICE_STATES, MAX_CITIES_PER_STATE, MAX_CITY_NAME_LENGTH,
 } = require('../constants/kycConstants');
 
@@ -110,11 +110,14 @@ const validateKycFieldsFor = (body = {}, fields = []) => {
 
 /**
  * Parse the Service Locations list: the states a vendor covers, each with an
- * optional set of cities.
+ * optional set of cities — or "All India" on its own.
  *
  * The STATE is constrained to the official list; cities deliberately are not,
  * because the vendor may type one the dropdown does not offer. Cities are
  * trimmed, de-duplicated case-insensitively, and length-capped.
+ *
+ * "All India" means the vendor serves the whole country, so it takes no cities
+ * and cannot be combined with individual states.
  *
  * @returns {{ serviceLocations: Array, problems: string[] }}
  */
@@ -150,6 +153,16 @@ const parseServiceLocations = (raw) => {
 
         if (!state) {
             problems.push(`${at}: select a state`);
+            return;
+        }
+        if (isAllIndia(state)) {
+            if (seenStates.has(ALL_INDIA)) return;     // listed twice, keep one
+            if (Array.isArray(rawCities) && rawCities.some((c) => clean(c))) {
+                problems.push(`${ALL_INDIA} covers every city — remove the cities listed under it`);
+                return;
+            }
+            seenStates.add(ALL_INDIA);
+            rows.push({ state: ALL_INDIA, cities: [] });
             return;
         }
         if (!isIndianState(state)) {
@@ -189,6 +202,10 @@ const parseServiceLocations = (raw) => {
         // Cities stay optional — a state on its own is a valid location
         rows.push({ state, cities });
     });
+
+    if (seenStates.has(ALL_INDIA) && rows.length > 1) {
+        problems.push(`${ALL_INDIA} cannot be combined with individual States / UTs — choose either All India or specific states`);
+    }
 
     return { serviceLocations: rows, problems };
 };

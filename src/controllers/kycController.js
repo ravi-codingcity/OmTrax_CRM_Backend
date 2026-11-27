@@ -10,14 +10,16 @@
  */
 
 const Notification = require('../models/Notification');
+const Vendor = require('../models/Vendor');
 const kycService = require('../services/kycService');
+const kycLog = require('../utils/kycLog');
 const { isConfigured, destroy } = require('../services/cloudinaryService');
 const { notifyRoles } = require('./vendorController');
 const { FINANCE_ROLES } = require('../utils/department');
 const {
     KYC_DOCUMENTS, MAX_FILE_MB, ALLOWED_LABEL, ALLOWED_EXTENSIONS,
-    OTHER_SERVICES, URP_VALUE, isUrp,
-    INDIAN_STATES, CITIES_BY_STATE, COMPANY_SIZES, formConfig, documentsForType,
+    OTHER_SERVICES, PURCHASE_KYC_EXTRA_OPTIONS, URP_VALUE, isUrp,
+    INDIAN_STATES, CITIES_BY_STATE, ALL_INDIA, COMPANY_SIZES, formConfig, documentsForType,
     allowedExtensionsFor, allowedLabelFor,
 } = require('../constants/kycConstants');
 const Item = require('../models/Item');
@@ -38,7 +40,8 @@ const materialOptions = async () => {
         const dbItems = await Item.find({ isActive: true }).select('name').lean();
         const seen = new Set();
         const names = [];
-        [...dbItems.map((i) => i.name), ...MASTER_ITEMS.map((i) => i.name)].forEach((n) => {
+        // The item master's materials, plus the Purchase-only extras
+        [...dbItems.map((i) => i.name), ...MASTER_ITEMS.map((i) => i.name), ...PURCHASE_KYC_EXTRA_OPTIONS].forEach((n) => {
             const key = String(n || '').trim().toLowerCase();
             if (!key || seen.has(key)) return;
             seen.add(key);
@@ -48,7 +51,7 @@ const materialOptions = async () => {
     } catch (err) {
         console.error('Material options lookup failed:', err.message);
         // The form is still usable with services alone
-        return MASTER_ITEMS.map((i) => i.name).sort((a, b) => a.localeCompare(b));
+        return [...MASTER_ITEMS.map((i) => i.name), ...PURCHASE_KYC_EXTRA_OPTIONS].sort((a, b) => a.localeCompare(b));
     }
 };
 
@@ -154,6 +157,10 @@ exports.getKycForm = async (req, res) => {
                 })),
                 // Dropdown sources for the new fields
                 stateOptions: INDIAN_STATES,
+                // Offered first in the Service Locations dropdown only — it is
+                // not a state, so it is not part of stateOptions (which also
+                // feeds the other-state GST dropdown)
+                allIndiaOption: ALL_INDIA,
                 // City suggestions per state. The vendor may type one that is
                 // not listed, so this is a convenience, not a constraint.
                 citiesByState: CITIES_BY_STATE,
@@ -195,6 +202,85 @@ exports.getKycForm = async (req, res) => {
     }
 };
 
+const ALREADY_SUBMITTED_MSG =
+    'This KYC form has already been submitted. Contact your OmTrax representative if you need to change anything.';
+
+// A failed document upload: name the documents, and list them for the form
+const uploadFailed = (res, err) => res.status(502).json({
+    success: false,
+    message: err.message,
+    failedDocuments: err.failedDocuments || [],
+});
+
+/**
+ * Upload the submission's files to Cloudinary, logging the outcome with
+ * Cloudinary's own reason for any failure. Throws what uploadKycDocuments throws.
+ */
+const storeDocuments = async (req, files, vendorId) => {
+    if (!files.length) return [];
+    const t = Date.now();
+    try {
+        const uploaded = await kycService.uploadKycDocuments(files, vendorId);
+        kycLog.info(req, 'stored in Cloudinary', {
+            files: uploaded.length, bytes: uploaded.reduce((n, d) => n + (d.bytes || 0), 0), ms: Date.now() - t,
+        });
+        return uploaded;
+    } catch (err) {
+        kycLog.error(req, 'Cloudinary upload FAILED — nothing saved, stored files removed', err, {
+            ms: Date.now() - t, filesSent: files.length, storedThenRemoved: err.stored || 0,
+        });
+        throw err;
+    }
+};
+
+const RECORD_CHANGED_MSG =
+    'Your KYC record was updated by our team while you were submitting, so nothing was saved. Please submit the form again.';
+
+/**
+ * Save a submission only if its link is still open, so two submissions of the
+ * same link — a double click, or the vendor retrying while the first attempt is
+ * still being processed — can never both be recorded. Whatever THIS request
+ * uploaded is removed from Cloudinary when its save does not go through, so a
+ * failed or losing submission leaves no files behind.
+ *
+ * @param {Object} openFilter the state the record must still be in
+ * @returns {Promise<'saved'|'already_submitted'|'record_changed'>}
+ */
+const saveIfStillOpen = async (req, vendor, openFilter, uploaded) => {
+    const open = { _id: vendor._id, kycToken: vendor.kycToken, ...openFilter };
+    vendor.$where = { kycToken: vendor.kycToken, ...openFilter };
+    const t = Date.now();
+    // Documents uploaded in pieces are no longer needed once the link is used.
+    // Best-effort: anything left behind expires on its own.
+    const releasePieces = () => kycService.clearStaged(vendor._id).catch((e) => kycLog.error(req, 'could not remove uploaded pieces', e));
+    try {
+        await vendor.save();
+        kycLog.info(req, 'saved to MongoDB', { vendor: String(vendor._id), documents: (vendor.kycDocuments || []).length, ms: Date.now() - t });
+        await releasePieces();
+        return 'saved';
+    } catch (err) {
+        await Promise.all(uploaded.map((d) => destroy(d).catch(() => false)));
+        // The record no longer matched what this request loaded. Mongoose
+        // reports that as a VersionError when the save also checks the version
+        // (it rewrites whole arrays), else as DocumentNotFoundError. Either way,
+        // look again: used link -> already submitted; still open -> someone
+        // else edited the record meanwhile, and the vendor just submits again.
+        if (err.name === 'DocumentNotFoundError' || err.name === 'VersionError') {
+            const outcome = (await Vendor.exists(open)) ? 'record_changed' : 'already_submitted';
+            kycLog.info(req, `not saved: ${outcome} — this attempt's ${uploaded.length} file(s) removed`, { mongo: err.name, ms: Date.now() - t });
+            if (outcome === 'already_submitted') await releasePieces();
+            return outcome;
+        }
+        kycLog.error(req, `MongoDB save FAILED — this attempt's ${uploaded.length} file(s) removed`, err, { ms: Date.now() - t });
+        throw err;
+    }
+};
+
+// The answer for a submission that saveIfStillOpen did not save
+const notSaved = (res, outcome) => res.status(409).json(outcome === 'already_submitted'
+    ? { success: false, message: ALREADY_SUBMITTED_MSG, status: 'already_submitted' }
+    : { success: false, message: RECORD_CHANGED_MSG, status: 'record_changed' });
+
 /**
  * The vendor resubmits the details and documents selected for correction.
  * Updates the SAME vendor record, then returns it to Finance's review queue.
@@ -203,6 +289,7 @@ const submitCorrection = async (req, res, vendor, round, files) => {
     const body = req.body || {};
     const parsed = kycService.validateCorrection(body, files, vendor, round);
     if (parsed.problems.length) {
+        kycLog.info(req, 'validation failed', { problems: parsed.problems });
         return res.status(400).json({
             success: false,
             message: 'Please correct the highlighted fields',
@@ -211,6 +298,7 @@ const submitCorrection = async (req, res, vendor, round, files) => {
     }
 
     if (files.length && !isConfigured) {
+        kycLog.error(req, 'Cloudinary is not configured on this server (CLOUDINARY_* missing)');
         return res.status(503).json({
             success: false,
             message: 'Document upload is temporarily unavailable. Please try again later or contact your OmTrax representative.',
@@ -219,19 +307,14 @@ const submitCorrection = async (req, res, vendor, round, files) => {
 
     let uploaded;
     try {
-        uploaded = await kycService.uploadKycDocuments(files, vendor._id);
+        uploaded = await storeDocuments(req, files, vendor._id);
     } catch (err) {
-        return res.status(502).json({ success: false, message: err.message });
+        return uploadFailed(res, err);
     }
 
     const { replaced } = kycService.applyCorrection(vendor, body, parsed, uploaded, round);
-    try {
-        await vendor.save();
-    } catch (err) {
-        // Nothing may point at the new files if the record was not saved
-        await Promise.all(uploaded.map((d) => destroy(d).catch(() => false)));
-        throw err;
-    }
+    const outcome = await saveIfStillOpen(req, vendor, { kycStatus: 'correction_sent', kycLinkType: 'correction' }, uploaded);
+    if (outcome !== 'saved') return notSaved(res, outcome);
 
     // The superseded files are removed only now that nothing refers to them.
     // Best-effort: a Cloudinary failure never undoes the vendor's submission.
@@ -274,20 +357,81 @@ const submitCorrection = async (req, res, vendor, round, files) => {
     });
 };
 
+// @desc    Receive one piece of a document. The hosting does not pass on
+//          requests of 128 KiB or more, so the form uploads each document in
+//          pieces and then submits the form naming the uploads.
+// @route   POST /api/kyc/:token/chunk
+// @access  Public (multipart/form-data: `chunk` + uploadId, field, fileName,
+//          mimeType, size, chunks, index)
+exports.receiveChunk = async (req, res) => {
+    try {
+        const { vendor, error, reason } = await kycService.resolveToken(req.params.token);
+        if (error) {
+            kycLog.info(req, 'document piece refused: link', { reason });
+            return res.status(reason === 'already_submitted' ? 409 : 410).json({ success: false, message: error, status: reason });
+        }
+        const result = await kycService.stageChunk(vendor, req.body || {}, req.file);
+        if (result.problem) {
+            kycLog.info(req, 'document piece refused', { field: (req.body || {}).field, problem: result.problem });
+            return res.status(400).json({ success: false, message: result.problem });
+        }
+        if (result.finishedHere) {
+            kycLog.info(req, 'document received', { vendor: String(vendor._id), field: result.field, bytes: result.size, pieces: result.chunks });
+        }
+        return res.status(200).json({ success: true, data: { complete: result.complete } });
+    } catch (error) {
+        kycLog.error(req, 'document piece FAILED', error);
+        return res.status(500).json({ success: false, message: 'Server error', error: error.message });
+    }
+};
+
 // @desc    Vendor submits their KYC details, materials and documents
 // @route   POST /api/kyc/:token
 // @access  Public (multipart/form-data)
 exports.submitKyc = async (req, res) => {
+    let stage = 'reading the request';
     try {
+        const direct = req.files || [];
+        kycLog.info(req, 'parsed', {
+            files: direct.map((f) => `${f.fieldname}:${f.size}`),
+            uploadedInPieces: (String((req.body && req.body.uploads) || '').match(/uploadId/g) || []).length,
+            fields: Object.keys(req.body || {}).length,
+        });
+
+        stage = 'checking the link';
         const { vendor, error, reason, correction } = await kycService.resolveToken(req.params.token);
         if (error) {
-            return res.status(reason === 'already_submitted' ? 409 : 410).json({ success: false, message: error });
+            kycLog.info(req, 'link refused', { reason });
+            // `status` lets the form tell "already received" from a dead link
+            return res.status(reason === 'already_submitted' ? 409 : 410).json({ success: false, message: error, status: reason });
         }
+        kycLog.info(req, 'link ok', {
+            vendor: String(vendor._id), kycType: vendor.kycType || 'purchase', mode: correction ? `correction round ${correction.round}` : 'standard',
+        });
 
-        const files = req.files || [];
+        // Documents the form uploaded in pieces (see KYC_CHUNK_BYTES): put them
+        // back together. From here on they are handled exactly like files that
+        // arrived in this request.
+        stage = 'reassembling the uploaded documents';
+        const staged = await kycService.loadStagedFiles(vendor._id, req.body && req.body.uploads);
+        if (req.body) delete req.body.uploads;
+        if (staged.problems.length) {
+            kycLog.info(req, 'uploaded documents incomplete', { problems: staged.problems });
+            return res.status(400).json({
+                success: false,
+                message: 'Some documents did not finish uploading',
+                errors: staged.problems,
+                status: 'upload_incomplete',
+            });
+        }
+        if (staged.files.length) kycLog.info(req, 'documents reassembled', { files: staged.files.map((f) => `${f.fieldname}:${f.size}`) });
+        const files = [...direct, ...staged.files];
+        stage = correction ? 'correction submission' : 'submission';
 
-        // A Correction KYC Link resubmits only what was selected for correction
-        if (correction) return submitCorrection(req, res, vendor, correction, files);
+        // A Correction KYC Link resubmits only what was selected for correction.
+        // Awaited so a failure inside it reaches the catch below and the vendor
+        // gets an answer instead of a request that never completes.
+        if (correction) return await submitCorrection(req, res, vendor, correction, files);
 
         // --- Validate everything before touching Cloudinary or Mongo ---
         // The form type comes from the vendor's own record, never from the
@@ -295,6 +439,7 @@ exports.submitKyc = async (req, res) => {
         const { problems, materials, services, otherStateGst, serviceLocations } =
             kycService.validateSubmission(req.body || {}, files, vendor.kycType);
         if (problems.length) {
+            kycLog.info(req, 'validation failed', { problems });
             return res.status(400).json({
                 success: false,
                 message: 'Please correct the highlighted fields',
@@ -303,6 +448,7 @@ exports.submitKyc = async (req, res) => {
         }
 
         if (files.length && !isConfigured) {
+            kycLog.error(req, 'Cloudinary is not configured on this server (CLOUDINARY_* missing)');
             return res.status(503).json({
                 success: false,
                 message: 'Document upload is temporarily unavailable. Please try again later or contact your OmTrax representative.',
@@ -312,13 +458,16 @@ exports.submitKyc = async (req, res) => {
         // --- Upload, then persist ---
         let uploaded;
         try {
-            uploaded = await kycService.uploadKycDocuments(files, vendor._id);
+            stage = 'uploading to Cloudinary';
+            uploaded = await storeDocuments(req, files, vendor._id);
         } catch (err) {
-            return res.status(502).json({ success: false, message: err.message });
+            return uploadFailed(res, err);
         }
 
+        stage = 'saving to MongoDB';
         kycService.applySubmission(vendor, req.body, materials, uploaded, services, otherStateGst, serviceLocations);
-        await vendor.save();
+        const outcome = await saveIfStillOpen(req, vendor, { kycStatus: { $in: ['sent', 'not_sent'] } }, uploaded);
+        if (outcome !== 'saved') return notSaved(res, outcome);
 
         // --- Notify Finance that a submission is waiting ---
         await notifyRoles(FINANCE_ROLES, {
@@ -357,6 +506,7 @@ exports.submitKyc = async (req, res) => {
             },
         });
     } catch (error) {
+        kycLog.error(req, `FAILED while ${stage}`, error);
         console.error('Submit KYC error:', error);
         res.status(500).json({ success: false, message: 'Server error', error: error.message });
     }

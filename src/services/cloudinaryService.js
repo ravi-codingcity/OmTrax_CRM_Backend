@@ -93,7 +93,9 @@ const uploadBuffer = (buffer, { folder = KYC_FOLDER, publicId, originalName, mim
                 context: originalName ? { original_name: originalName } : undefined,
             },
             (err, result) => {
-                if (err) return failed(new Error(err.message || 'Upload failed'));
+                // Keep Cloudinary's HTTP status (e.g. 400 bad file, 401 credentials,
+                // 420 rate limit, 499 timeout) for the server log
+                if (err) return failed(Object.assign(new Error(err.message || 'Upload failed'), { httpCode: err.http_code }));
                 if (!result) return failed(new Error('Upload returned no result'));
                 done({
                     url: result.secure_url,

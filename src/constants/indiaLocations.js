@@ -64,6 +64,13 @@ const CITIES_BY_STATE = {
 const isIndianState = (v) => INDIAN_STATES.includes(String(v ?? '').trim());
 const citiesForState = (state) => CITIES_BY_STATE[String(state ?? '').trim()] || [];
 
+// A Service Location meaning "throughout India". Offered beside the states,
+// but it is not a state: it stands alone (never with individual states) and
+// takes no cities. Kept out of INDIAN_STATES so lists that need a real state —
+// such as the other-state GST registrations — never accept it.
+const ALL_INDIA = 'All India';
+const isAllIndia = (v) => String(v ?? '').trim().toLowerCase() === ALL_INDIA.toLowerCase();
+
 // Bounds on what one vendor may submit. Generous, but a crafted request cannot
 // post thousands of rows.
 const MAX_SERVICE_STATES = INDIAN_STATES.length;   // at most every state once
@@ -75,6 +82,8 @@ module.exports = {
     CITIES_BY_STATE,
     isIndianState,
     citiesForState,
+    ALL_INDIA,
+    isAllIndia,
     MAX_SERVICE_STATES,
     MAX_CITIES_PER_STATE,
     MAX_CITY_NAME_LENGTH,

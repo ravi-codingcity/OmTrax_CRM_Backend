@@ -6,7 +6,9 @@
  */
 
 const Vendor = require('../models/Vendor');
+const KycUploadChunk = require('../models/KycUploadChunk');
 const { uploadBuffer, signedUrlFor, destroy, isConfigured, NOT_CONFIGURED_MSG } = require('./cloudinaryService');
+const { isAcceptedFile, formatRefusal } = require('../middleware/upload');
 const {
     validateKycFields, validateKycFieldsFor, parseMaterials, parseServices, parseOtherStateGst,
     parseServiceLocations, validateRequiredDocuments, validateFiles, clean,
@@ -14,6 +16,7 @@ const {
 const {
     DOC_FIELD_TO_TYPE, DOC_TYPE_LABELS, formConfig, VEHICLE_SERVICE,
     correctionFieldsFor, isUrp,
+    MAX_FILE_BYTES, MAX_FILE_MB, MAX_FILES, KYC_CHUNK_BYTES,
 } = require('../constants/kycConstants');
 
 /**
@@ -253,8 +256,8 @@ const uploadKycDocuments = async (files, vendorId) => {
                     },
                 };
             } catch (err) {
-                console.error(`KYC upload failed for ${file.originalname}:`, err.message);
-                return { ok: false, name: file.originalname, reason: err.message };
+                console.error(`KYC upload failed for ${file.fieldname} "${file.originalname}":`, err.message);
+                return { ok: false, field: file.fieldname, name: file.originalname, bytes: file.size, reason: err.message, httpCode: err.httpCode };
             }
         })
     );
@@ -265,13 +268,27 @@ const uploadKycDocuments = async (files, vendorId) => {
         await Promise.all(
             settled.filter((r) => r.ok).map((r) => destroy(r.doc).catch(() => false))
         );
-        const names = failures.map((f) => `"${f.name}"`).join(', ');
+        // Name each failed document the way the vendor knows it — by the
+        // slot it was uploaded in, then the file — so they know what to retry
+        const failedDocuments = failures.map((f) => ({
+            field: f.field,
+            label: DOC_TYPE_LABELS[DOC_FIELD_TO_TYPE[f.field]] || 'Document',
+            fileName: f.name,
+        }));
+        const names = failedDocuments.map((d) => `${d.label} ("${d.fileName}")`).join(', ');
+        // This step runs between our server and the document store, after the
+        // vendor's upload has already arrived — it is not their connection
         const timedOut = failures.some((f) => /timed out/i.test(f.reason || ''));
-        throw new Error(
+        const error = new Error(
             timedOut
-                ? `Uploading ${names} timed out. Please check your connection and try again.`
-                : `Could not upload ${names}. Please try again.`
+                ? `Storing ${names} took too long on our side. Nothing has been saved — please submit again.`
+                : `Could not store ${names}. Nothing has been saved — please submit again.`
         );
+        error.failedDocuments = failedDocuments;
+        // For the server log only: Cloudinary's own reason for each failure
+        error.failures = failures.map((f) => ({ field: f.field, bytes: f.bytes, reason: f.reason, httpCode: f.httpCode }));
+        error.stored = settled.length - failures.length;
+        throw error;
     }
 
     return settled.map((r) => r.doc);
@@ -422,12 +439,121 @@ const applySubmission = (vendor, body, materials, uploadedDocs, services = [], o
     return vendor;
 };
 
+// --- Documents uploaded in pieces ----------------------------------------------
+//
+// The hosting does not pass on request bodies of 128 KiB or more, so the form
+// uploads each document in pieces of KYC_CHUNK_BYTES, then submits the form
+// naming the uploads. The pieces are reassembled into exactly what multer would
+// have produced, and from there the submission takes the usual path.
+
+const UPLOAD_ID = /^[A-Za-z0-9]{8,40}$/;
+// Cap on what one KYC link can hold at a time: three full submissions' worth
+const MAX_STAGED_PIECES = 3 * MAX_FILES * Math.ceil(MAX_FILE_BYTES / KYC_CHUNK_BYTES);
+
+const docLabel = (field) => DOC_TYPE_LABELS[DOC_FIELD_TO_TYPE[field]] || 'Document';
+
+/**
+ * Store one piece of a document. Each piece is checked on its own: the slot,
+ * the file's format and size, and that the piece is exactly the size its
+ * position implies — so the reassembled file is complete and in order.
+ *
+ * @param piece multer's file object for the `chunk` part
+ * @returns {Promise<{problem?: string, complete?: boolean}>}
+ */
+const stageChunk = async (vendor, body, piece) => {
+    const field = String(body.field || '');
+    const fileName = String(body.fileName || '').slice(0, 200);
+    const mimeType = String(body.mimeType || '');
+    const uploadId = String(body.uploadId || '');
+    const size = Number(body.size);
+    const chunks = Number(body.chunks);
+    const index = Number(body.index);
+
+    if (!UPLOAD_ID.test(uploadId)) return { problem: 'This upload could not be identified. Please submit again.' };
+    if (!DOC_FIELD_TO_TYPE[field]) return { problem: `"${field}" is not a document on this form.` };
+    if (!isAcceptedFile(field, fileName, mimeType)) return { problem: formatRefusal(field, fileName) };
+    if (!Number.isInteger(size) || size < 1 || size > MAX_FILE_BYTES) {
+        return { problem: `${docLabel(field)}: each document must be under ${MAX_FILE_MB} MB.` };
+    }
+    const expected = Math.ceil(size / KYC_CHUNK_BYTES);
+    const length = index < expected - 1 ? KYC_CHUNK_BYTES : size - KYC_CHUNK_BYTES * (expected - 1);
+    if (chunks !== expected || !Number.isInteger(index) || index < 0 || index >= chunks || !piece || piece.size !== length) {
+        return { problem: 'Part of a document arrived damaged. Please submit again.' };
+    }
+
+    const filter = { vendor: vendor._id, uploadId, index };
+    const isNew = !(await KycUploadChunk.exists(filter));
+    if (isNew && (await KycUploadChunk.countDocuments({ vendor: vendor._id })) >= MAX_STAGED_PIECES) {
+        return { problem: 'Too many documents have been uploaded for this form. Please contact your OmTrax representative.' };
+    }
+    const update = { $set: { field, fileName, mimeType, size, chunks, data: piece.buffer, createdAt: new Date() } };
+    try {
+        await KycUploadChunk.updateOne(filter, update, { upsert: true });
+    } catch (err) {
+        // The same piece arriving twice at once: the second write now matches
+        if (err.code !== 11000) throw err;
+        await KycUploadChunk.updateOne(filter, update);
+    }
+    const held = await KycUploadChunk.countDocuments({ vendor: vendor._id, uploadId });
+    if (held !== chunks) return { complete: false };
+    // Pieces arrive in parallel, so several requests can find the document
+    // complete; an atomic claim on piece 0 lets exactly one of them report it
+    const claim = await KycUploadChunk.updateOne(
+        { vendor: vendor._id, uploadId, index: 0, reported: { $ne: true } },
+        { $set: { reported: true } }
+    );
+    return { complete: true, finishedHere: claim.modifiedCount === 1, field, size, chunks };
+};
+
+/**
+ * Reassemble the documents a submission names (its `uploads` field, JSON:
+ * [{ uploadId }]) into multer-style file objects. Only this vendor's pieces are
+ * looked at, and the file details come from what was stored, not the request.
+ *
+ * @returns {Promise<{files: Array, problems: string[]}>}
+ */
+const loadStagedFiles = async (vendorId, raw) => {
+    if (raw === undefined || raw === null || raw === '') return { files: [], problems: [] };
+    let list;
+    try { list = JSON.parse(raw); } catch { list = null; }
+    const ids = Array.isArray(list) ? list.map((u) => String((u && u.uploadId) || '')) : [];
+    if (!Array.isArray(list) || list.length > MAX_FILES || ids.some((id) => !UPLOAD_ID.test(id)) || new Set(ids).size !== ids.length) {
+        return { files: [], problems: ['The uploaded documents could not be matched to this form. Please submit again.'] };
+    }
+
+    const pieces = await KycUploadChunk.find({ vendor: vendorId, uploadId: { $in: ids } }).sort({ uploadId: 1, index: 1 }).lean();
+    const byUpload = new Map(ids.map((id) => [id, []]));
+    pieces.forEach((p) => byUpload.get(p.uploadId).push(p));
+
+    const files = [];
+    const problems = [];
+    list.forEach((u, n) => {
+        const group = byUpload.get(ids[n]);
+        const first = group[0];
+        const intact = first && group.length === first.chunks && group.every((p, i) => (
+            p.index === i && p.size === first.size && p.field === first.field
+            && p.fileName === first.fileName && p.mimeType === first.mimeType
+        ));
+        const buffer = intact ? Buffer.concat(group.map((p) => Buffer.from(p.data.buffer || p.data))) : null;
+        if (!buffer || buffer.length !== first.size) {
+            const name = (first && first.fileName) || String(u.fileName || 'a document');
+            problems.push(`${docLabel((first && first.field) || u.field)} ("${name}") did not finish uploading. Please submit again.`);
+            return;
+        }
+        files.push({ fieldname: first.field, originalname: first.fileName, mimetype: first.mimeType, size: buffer.length, buffer });
+    });
+    return { files, problems };
+};
+
+/** Remove every piece held for this vendor (once their submission is saved). */
+const clearStaged = (vendorId) => KycUploadChunk.deleteMany({ vendor: vendorId });
+
 /**
  * Decorate a vendor's documents with per-request signed view/download URLs.
  * Called only after the caller's permissions have been checked.
  */
-const withSignedDocuments = (vendor) => {
-    const obj = typeof vendor.toSafeJSON === 'function' ? vendor.toSafeJSON() : { ...vendor };
+const withSignedDocuments = (vendor, safeOptions = {}) => {
+    const obj = typeof vendor.toSafeJSON === 'function' ? vendor.toSafeJSON(safeOptions) : { ...vendor };
     obj.kycDocuments = (obj.kycDocuments || []).map((d) => ({
         ...d,
         label: DOC_TYPE_LABELS[d.docType] || 'Document',
@@ -447,5 +573,8 @@ module.exports = {
     validateCorrection,
     applyCorrection,
     withSignedDocuments,
+    stageChunk,
+    loadStagedFiles,
+    clearStaged,
     VENDOR_WRITABLE,
 };

@@ -10,6 +10,14 @@
 const MAX_FILE_BYTES = 1 * 1024 * 1024;
 const MAX_FILE_MB = 1;
 
+// Documents reach the server in pieces of this size. The hosting (Apache +
+// Passenger) does not pass on any request body of 128 KiB or more, so every
+// request must stay well below that; 96 KiB leaves room for the multipart
+// envelope. The pieces wait in MongoDB until the form is submitted, and are
+// removed automatically if it never is.
+const KYC_CHUNK_BYTES = 96 * 1024;
+const KYC_STAGED_TTL_SECONDS = 24 * 60 * 60;
+
 // Allowed formats: JPG/JPEG, PDF, and Excel (.xls / .xlsx) only.
 // Keyed by mime type; `ext` is used as a second line of defence because some
 // browsers report Excel files with a generic or vendor-specific mime type.
@@ -193,8 +201,11 @@ const KYC_STATUSES = [
 //   superseded     — a full KYC link was generated instead, ending the round
 const CORRECTION_ROUND_STATUSES = ['requested', 'link_generated', 'submitted', 'superseded'];
 
-// How long a generated KYC link stays usable
-const TOKEN_TTL_DAYS = 30;
+// How long a generated KYC link stays usable, counted from the moment it is
+// generated. Applies to full and Correction KYC Links, for every department.
+// Links issued under the earlier 30-day rule were moved onto this one by
+// scripts/extendKycLinks.js (60 days from their own generation date).
+const TOKEN_TTL_DAYS = 60;
 
 // How long a signed document URL stays valid once Purchase/Finance requests it
 const SIGNED_URL_TTL_SECONDS = 5 * 60;
@@ -210,12 +221,14 @@ const isUrp = (value) => String(value ?? '').trim().toUpperCase() === URP_VALUE;
  * Services a vendor may offer, collected by the Operations form. The Purchase
  * Department's item master supplies the material options separately.
  *
- * Order is meaningful: the four most commonly picked Operations services lead
- * the list so the vendor sees them first, and the rest follow alphabetically.
+ * Order is meaningful: the most commonly picked Operations services lead the
+ * list so the vendor sees them first, and the rest follow alphabetically.
+ * Car Transportation sits beside Transportation, its closest neighbour.
  * Nothing has been removed.
  */
 const PRIORITY_SERVICES = [
     'Transportation',
+    'Car Transportation',
     'Loading and Unloading',
     'Labour',
     'Handy Man',
@@ -240,12 +253,23 @@ const OTHER_SERVICES = [
     'Tour & Travel',
 ];
 
+/**
+ * Extra choices in the PURCHASE KYC form's dropdown, offered beside the
+ * materials from the Purchase item master. These are services Purchase buys
+ * rather than stock items, so they are kept out of the item master (which also
+ * drives inventory) and live here. Purchase form only — the Operations form's
+ * list is OTHER_SERVICES above and does not include them.
+ */
+const PURCHASE_KYC_EXTRA_OPTIONS = [
+    'Courier and Postal Service',
+];
+
 // --- Service location ------------------------------------------------------
 
 // States, their cities and the submission bounds live in indiaLocations.js —
 // shared reference data rather than a second copy of the same list.
 const {
-    INDIAN_STATES, CITIES_BY_STATE, isIndianState, citiesForState,
+    INDIAN_STATES, CITIES_BY_STATE, isIndianState, citiesForState, ALL_INDIA, isAllIndia,
     MAX_SERVICE_STATES, MAX_CITIES_PER_STATE, MAX_CITY_NAME_LENGTH,
 } = require('./indiaLocations');
 
@@ -376,9 +400,12 @@ module.exports = {
     isUrp,
     OTHER_SERVICES,
     PRIORITY_SERVICES,
+    PURCHASE_KYC_EXTRA_OPTIONS,
     INDIAN_STATES,
     CITIES_BY_STATE,
     isIndianState,
+    ALL_INDIA,
+    isAllIndia,
     citiesForState,
     MAX_SERVICE_STATES,
     MAX_CITIES_PER_STATE,
@@ -396,6 +423,8 @@ module.exports = {
     MAX_FILE_BYTES,
     MAX_FILE_MB,
     MAX_FILES,
+    KYC_CHUNK_BYTES,
+    KYC_STAGED_TTL_SECONDS,
     ALLOWED_TYPES,
     ALLOWED_MIME_TYPES,
     ALLOWED_EXTENSIONS,

@@ -8,6 +8,7 @@ const {
     ROLES_BY_DEPARTMENT,
     CROSS_DEPARTMENT_ROLES,
     ADMIN_LEVEL_ROLES,
+    WAREHOUSE_ROLES,
     resolveDepartment,
     departmentQuery,
 } = require('../utils/department');
@@ -41,6 +42,12 @@ const isRoleAllowedForDept = (role, department) => {
     if (role === 'business_sub') return false;
     return (ROLES_BY_DEPARTMENT[department] || []).includes(role);
 };
+
+// A Warehouse user works the storage location named in their branch, so the
+// account is useless — and sees nothing — without one.
+const missingWarehouseLocation = (department, role, branch) =>
+    department === 'warehouse' && WAREHOUSE_ROLES.includes(role) && !String(branch ?? '').trim();
+const LOCATION_REQUIRED = 'Choose the storage location this Warehouse user manages';
 
 // @desc    Login user
 // @route   POST /api/auth/login
@@ -244,6 +251,10 @@ exports.updateUser = async (req, res) => {
             });
         }
 
+        if (missingWarehouseLocation(targetDept, role !== undefined ? role : user.role, branch !== undefined ? branch : user.branch)) {
+            return res.status(400).json({ success: false, message: LOCATION_REQUIRED });
+        }
+
         // Safety: don't let the last active admin be demoted or deactivated
         const demotingLastAdmin = ADMIN_LEVEL_ROLES.includes(user.role) &&
             ((role !== undefined && !ADMIN_LEVEL_ROLES.includes(role)) || isActive === false);
@@ -301,6 +312,10 @@ exports.createUser = async (req, res) => {
                 success: false,
                 message: `Role '${finalRole}' is not valid for the ${department} department`
             });
+        }
+
+        if (missingWarehouseLocation(department, finalRole, branch)) {
+            return res.status(400).json({ success: false, message: LOCATION_REQUIRED });
         }
 
         const existingUser = await User.findOne({ $or: [{ username }, { email }] });

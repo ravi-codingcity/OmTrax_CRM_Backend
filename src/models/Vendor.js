@@ -74,6 +74,18 @@ const serviceSchema = new mongoose.Schema({
     addedAt: { type: Date, default: Date.now }
 }, { _id: true });
 
+// One Vendor Code event (Finance, admin, director only). Kept apart from
+// kycHistory, which other departments can read, so a code never appears there.
+const vendorCodeHistorySchema = new mongoose.Schema({
+    action: { type: String, enum: ['assigned', 'changed'], required: true },
+    code: { type: String, trim: true, required: true },
+    previousCode: { type: String, trim: true },
+    reason: { type: String, trim: true },
+    byUser: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    byName: { type: String, trim: true },
+    at: { type: Date, default: Date.now },
+}, { _id: false });
+
 // Append-only audit trail of everything that happens to this vendor's KYC.
 const kycHistorySchema = new mongoose.Schema({
     action: {
@@ -255,6 +267,22 @@ const vendorSchema = new mongoose.Schema({
         remarks: { type: String, trim: true }
     },
 
+    // --- Vendor Code (Finance, admin and director only) ---
+    // Finance's own identifier, typed in by hand once the KYC is approved, to
+    // tell apart vendors that share a name. Every path below is `select: false`:
+    // no query returns it unless it asks for it by name, so no response built
+    // for another department (vendor lists, purchase orders, ...) can carry it.
+    // Only the code paths checked with canManageVendorCode ask.
+    vendorCode: { type: String, trim: true, select: false },
+    // Every code this vendor has ever held, normalised (see vendorCodeKey). The
+    // unique index below makes each code belong to ONE vendor for good: it can
+    // never be given to another vendor, even after this one's code is changed.
+    vendorCodeKeys: { type: [String], default: undefined, select: false },
+    vendorCodeAssignedAt: { type: Date, select: false },
+    vendorCodeAssignedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', select: false },
+    vendorCodeAssignedByName: { type: String, trim: true, select: false },
+    vendorCodeHistory: { type: [vendorCodeHistorySchema], default: undefined, select: false },
+
     kycHistory: [kycHistorySchema],
 
     // Correction rounds, oldest first. No default, so records that have never
@@ -280,6 +308,13 @@ const vendorSchema = new mongoose.Schema({
 
 vendorSchema.index({ kycStatus: 1, createdAt: -1 });
 vendorSchema.index({ vendorName: 1, companyName: 1 });
+// Vendor Codes are unique across the whole CRM, enforced by the database so two
+// users saving the same code at the same moment cannot both succeed.
+// Only vendors holding a code are indexed.
+vendorSchema.index(
+    { vendorCodeKeys: 1 },
+    { unique: true, partialFilterExpression: { vendorCodeKeys: { $type: 'string' } } }
+);
 
 // Generate a fresh, unguessable KYC token. 32 random bytes -> 64 hex chars.
 vendorSchema.statics.generateToken = function () {
@@ -318,7 +353,12 @@ vendorSchema.methods.logKyc = function (action, actor, extra = {}) {
 };
 
 // Never expose the raw token or full bank account number in list payloads.
-vendorSchema.methods.toSafeJSON = function () {
+//
+// `vendorCode: true` keeps the Vendor Code — pass it ONLY for a user allowed to
+// see it (canManageVendorCode: Finance, admin, director).
+// Without it the code is removed even if a query happened to load it, so a
+// response for another department can never carry it.
+vendorSchema.methods.toSafeJSON = function ({ vendorCode = false } = {}) {
     const v = this.toObject();
     // The token is the credential for the public form and is never returned.
     // `hasKycLink` lets the UI offer "Copy KYC Link" without it; the link
@@ -326,6 +366,15 @@ vendorSchema.methods.toSafeJSON = function () {
     v.hasKycLink = !!(v.kycLinkUrl || v.kycToken);
     delete v.kycToken;
     delete v.kycLinkUrl;
+    // Internal uniqueness keys — never returned to anyone
+    delete v.vendorCodeKeys;
+    if (!vendorCode) {
+        delete v.vendorCode;
+        delete v.vendorCodeAssignedAt;
+        delete v.vendorCodeAssignedBy;
+        delete v.vendorCodeAssignedByName;
+        delete v.vendorCodeHistory;
+    }
     return v;
 };
 

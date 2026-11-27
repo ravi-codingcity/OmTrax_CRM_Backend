@@ -3,6 +3,7 @@ const router = express.Router();
 const { body } = require('express-validator');
 const vendorController = require('../controllers/vendorController');
 const vendorDocumentController = require('../controllers/vendorDocumentController');
+const vendorCodeController = require('../controllers/vendorCodeController');
 const { protect, authorize } = require('../middleware/auth');
 
 // Vendors are shared between Purchase and Finance, so this router is NOT gated
@@ -17,6 +18,12 @@ const vendorValidation = [
 
 // Helper routes before /:id
 router.get('/stats', vendorController.getVendorStats);
+
+// Vendor Codes — Finance, admin and director only (enforced in the controller:
+// every other role gets 403)
+router.get('/vendor-codes/check', vendorCodeController.checkVendorCode);
+router.post('/:id/vendor-code', vendorCodeController.assignVendorCode);
+router.put('/:id/vendor-code', vendorCodeController.changeVendorCode);
 
 // Two independent entry points into the register:
 //   POST /            -> Add Vendor manually (never mints a KYC link)

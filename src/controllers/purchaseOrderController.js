@@ -1,5 +1,5 @@
 const PurchaseOrder = require('../models/PurchaseOrder');
-const { PO_STATUSES, LEGACY_SENT_STATUSES } = PurchaseOrder;
+const { PO_STATUSES, LEGACY_SENT_STATUSES, PO_GST_RATES } = PurchaseOrder;
 const Vendor = require('../models/Vendor');
 const RateComparison = require('../models/RateComparison');
 const Notification = require('../models/Notification');
@@ -55,10 +55,39 @@ const normaliseItems = (items) =>
 // `notes` and `termsAndConditions` were removed from the PO form. The schema
 // keeps both so existing orders retain their content, but neither is writable
 // any more — point-wise `terms` replaced the free-text block.
+// GST and discount are not listed: each has rules of its own and is read
+// separately (GST_MESSAGE and readDiscount below).
 const EDITABLE = [
-    'poDate', 'deliveryLocation', 'expectedDeliveryDate',
-    'paymentTerms', 'taxPercent', 'discount',
+    'poDate', 'deliveryLocation', 'expectedDeliveryDate', 'paymentTerms',
 ];
+
+const GST_MESSAGE = `Select a GST rate of ${PO_GST_RATES.join('% or ')}%`;
+
+/**
+ * The discount fields a request sets, or { error }. The discount is entered as
+ * a percentage of the subtotal; the rupee amount is then derived on save. An
+ * older app build may still send the rupee amount as `discount` — that is kept
+ * as a fixed amount, exactly as before.
+ *
+ * @returns {{ discountPercent: number } | { discountPercent: undefined, discount: number } | { error: string } | null}
+ *          null when the request does not touch the discount
+ */
+const readDiscount = (body) => {
+    if (body.discountPercent !== undefined) {
+        const raw = body.discountPercent;
+        const pct = raw === '' || raw === null ? 0 : Number(raw);
+        if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+            return { error: 'Discount must be a percentage between 0 and 100' };
+        }
+        return { discountPercent: +pct.toFixed(2) };
+    }
+    if (body.discount !== undefined) {
+        const amount = Number(body.discount) || 0;
+        if (amount < 0) return { error: 'Discount cannot be negative' };
+        return { discountPercent: undefined, discount: amount };
+    }
+    return null;
+};
 
 // Normalise the point-wise terms: trim, collapse repeated spaces, drop blanks,
 // de-duplicate case-insensitively, and cap the list at a sane length.
@@ -120,6 +149,17 @@ exports.createPurchaseOrder = async (req, res) => {
             }
         }
 
+        // GST is one of the allowed rates; no other rate can be raised
+        const taxPercent = Number(req.body.taxPercent);
+        if (req.body.taxPercent === undefined || req.body.taxPercent === '' || !PO_GST_RATES.includes(taxPercent)) {
+            return res.status(400).json({ success: false, message: GST_MESSAGE });
+        }
+        // A new order stores its discount as a percentage — 0% when none is given
+        const discountFields = readDiscount(req.body) || { discountPercent: 0 };
+        if (discountFields.error) {
+            return res.status(400).json({ success: false, message: discountFields.error });
+        }
+
         const po = new PurchaseOrder({
             poNumber: await PurchaseOrder.nextPoNumber(),
             poDate: req.body.poDate || new Date(),
@@ -130,8 +170,8 @@ exports.createPurchaseOrder = async (req, res) => {
             rateComparison: rateComparison ? rateComparison._id : undefined,
             rateComparisonNumber: rateComparison ? rateComparison.comparisonNumber : undefined,
             items,
-            taxPercent: Number(req.body.taxPercent) || 0,
-            discount: Number(req.body.discount) || 0,
+            taxPercent,
+            ...discountFields,
             deliveryLocation: req.body.deliveryLocation,
             expectedDeliveryDate: req.body.expectedDeliveryDate || undefined,
             paymentTerms: req.body.paymentTerms || vendor.paymentTerms,
@@ -375,6 +415,15 @@ const dayKey = (d) => {
     return isNaN(x.getTime()) ? null : x.toISOString().slice(0, 10);
 };
 
+// The discount as entered: a percentage, or — on an order saved before
+// percentages — a fixed amount. "No discount" reads the same either way, so
+// re-saving an untouched older order is not recorded as an edit.
+const discountKey = (po) => {
+    if (po.discountPercent != null) return `pct:${Number(po.discountPercent)}`;
+    const amount = Number(po.discount) || 0;
+    return amount ? `amt:${amount}` : 'pct:0';
+};
+
 // A comparable snapshot of everything an edit may change, so a save that alters
 // nothing is not recorded as an edit.
 const editableSnapshot = (po) => ({
@@ -384,7 +433,7 @@ const editableSnapshot = (po) => ({
     expectedDeliveryDate: dayKey(po.expectedDeliveryDate),
     paymentTerms: po.paymentTerms || '',
     taxPercent: Number(po.taxPercent) || 0,
-    discount: Number(po.discount) || 0,
+    discount: discountKey(po),
     items: JSON.stringify((po.items || []).map((l) => [l.itemName, Number(l.quantity) || 0, l.unit || '', Number(l.rate) || 0])),
     terms: JSON.stringify(po.terms || []),
 });
@@ -419,6 +468,20 @@ exports.updatePurchaseOrder = async (req, res) => {
         EDITABLE.forEach((f) => {
             if (req.body[f] !== undefined) po[f] = req.body[f];
         });
+        if (req.body.taxPercent !== undefined) {
+            const taxPercent = Number(req.body.taxPercent);
+            // An order saved before the 5% / 18% rule may keep its rate, but a
+            // change must be to one of the allowed rates
+            if (taxPercent !== Number(po.taxPercent) && !PO_GST_RATES.includes(taxPercent)) {
+                return res.status(400).json({ success: false, message: GST_MESSAGE });
+            }
+            po.taxPercent = taxPercent;
+        }
+        const discountFields = readDiscount(req.body);
+        if (discountFields?.error) {
+            return res.status(400).json({ success: false, message: discountFields.error });
+        }
+        if (discountFields) Object.assign(po, discountFields);
         if (req.body.expectedDeliveryDate === '' || req.body.expectedDeliveryDate === null) {
             po.expectedDeliveryDate = undefined;
         }

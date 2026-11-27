@@ -9,7 +9,10 @@ const { protect, authorize, allowDepartment } = require('../middleware/auth');
 
 const entryValidation = [
     body('itemName').trim().notEmpty().withMessage('Item name is required'),
-    body('quantityPurchased').notEmpty().withMessage('Quantity is required').isFloat({ min: 0 }).withMessage('Quantity must be a positive number')
+    // Where the Warehouse is to receive it — without one nobody can confirm receipt
+    body('storageLocation').trim().notEmpty().withMessage('Storage location is required'),
+    body('quantityPurchased').notEmpty().withMessage('Quantity is required').isFloat({ min: 0 }).withMessage('Quantity must be a positive number'),
+    body('gstRate').optional({ values: 'falsy' }).isFloat({ min: 0, max: 100 }).withMessage('GST % must be between 0 and 100')
 ];
 
 // All purchase routes require auth + membership of the purchase department (or admin)
@@ -30,19 +33,14 @@ router.route('/locations')
     .get(storageLocationController.getLocations)
     .post(storageLocationController.createLocation);
 
-// Inventory & dashboard
-router.get('/inventory', purchaseController.getInventory);
+// Purchase dashboard. Stock, receiving, dispatch and returns are served by
+// the Warehouse Department (/api/warehouse), not here.
 router.get('/stats', purchaseController.getStats);
 
 // Purchase entries
 router.route('/entries')
     .get(purchaseController.getEntries)
     .post(entryValidation, purchaseController.createEntry);
-
-// Lifecycle actions (before /:id catch-all patterns)
-router.post('/entries/:id/receive', purchaseController.receiveEntry);
-router.post('/entries/:id/dispatch', purchaseController.addDispatch);
-router.post('/entries/:id/return', purchaseController.addReturn);
 
 router.route('/entries/:id')
     .get(purchaseController.getEntry)

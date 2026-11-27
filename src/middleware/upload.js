@@ -13,24 +13,33 @@
 
 const multer = require('multer');
 const path = require('path');
+const kycLog = require('../utils/kycLog');
 const {
-    MAX_FILE_BYTES, MAX_FILE_MB, MAX_FILES,
+    MAX_FILE_BYTES, MAX_FILE_MB, MAX_FILES, KYC_CHUNK_BYTES,
     ALLOWED_TYPES, ALLOWED_EXTENSIONS, ALLOWED_LABEL,
     allowedTypesFor, allowedExtensionsFor, allowedLabelFor,
 } = require('../constants/kycConstants');
 
-const fileFilter = (req, file, cb) => {
-    const ext = path.extname(file.originalname || '').slice(1).toLowerCase();
+/**
+ * Is this file acceptable for this document slot? Used for whole files here
+ * and for documents uploaded in pieces (checked on every piece).
+ */
+const isAcceptedFile = (field, originalName, mimetype) => {
+    const ext = path.extname(originalName || '').slice(1).toLowerCase();
     // Accepted formats depend on the slot: the two template documents also take
     // .doc / .docx, everything else keeps the original rules.
-    const types = allowedTypesFor(file.fieldname);
-    const byMime = types[file.mimetype];
+    const byMime = allowedTypesFor(field)[mimetype];
 
     // Both the declared mime type and the real extension have to be acceptable.
-    if (byMime && allowedExtensionsFor(file.fieldname).includes(ext) && byMime.ext.includes(ext)) {
-        return cb(null, true);
-    }
-    cb(new Error(`"${file.originalname}" is not an accepted format. Upload ${allowedLabelFor(file.fieldname)} only.`));
+    return !!(byMime && allowedExtensionsFor(field).includes(ext) && byMime.ext.includes(ext));
+};
+
+const formatRefusal = (field, originalName) =>
+    `"${originalName}" is not an accepted format. Upload ${allowedLabelFor(field)} only.`;
+
+const fileFilter = (req, file, cb) => {
+    if (isAcceptedFile(file.fieldname, file.originalname, file.mimetype)) return cb(null, true);
+    cb(new Error(formatRefusal(file.fieldname, file.originalname)));
 };
 
 const upload = multer({
@@ -47,13 +56,34 @@ const upload = multer({
 const kycDocuments = upload.any();
 
 /**
+ * One piece of a document (see KYC_CHUNK_BYTES): a single `chunk` part plus a
+ * few short text fields describing the file it belongs to.
+ */
+const pieceParser = multer({
+    storage: multer.memoryStorage(),
+    // One byte of headroom: multer treats a part of exactly `fileSize` bytes as
+    // over the limit. The exact length of every piece is checked when stored.
+    limits: { fileSize: KYC_CHUNK_BYTES + 1, files: 1, fields: 12, fieldSize: 1024 },
+}).single('chunk');
+const kycChunk = (req, res, next) => {
+    req.kycPiece = true;
+    pieceParser(req, res, next);
+};
+
+/**
  * Turn multer's own errors into the app's standard JSON envelope, so an
  * oversized file reads as a clear message rather than a 500.
  */
 const handleUploadErrors = (err, req, res, next) => {
+    // KYC submissions are tagged by kycLog.begin; record why the body was refused,
+    // including errors the app's general handler would not log in production
+    // (e.g. the connection dropping part-way through the upload)
+    if (req.kyc) kycLog.error(req, 'upload could not be read', err);
     if (err instanceof multer.MulterError) {
         const message = {
-            LIMIT_FILE_SIZE: `Each document must be under ${MAX_FILE_MB} MB.`,
+            LIMIT_FILE_SIZE: req.kycPiece
+                ? 'Part of a document arrived damaged. Please submit again.'
+                : `Each document must be under ${MAX_FILE_MB} MB.`,
             LIMIT_FILE_COUNT: `Upload at most ${MAX_FILES} documents.`,
             LIMIT_UNEXPECTED_FILE: 'Unexpected file field.',
         }[err.code] || 'File upload failed.';
@@ -65,4 +95,7 @@ const handleUploadErrors = (err, req, res, next) => {
     return next(err);
 };
 
-module.exports = { upload, kycDocuments, handleUploadErrors, MAX_FILE_BYTES, MAX_FILE_MB, MAX_FILES };
+module.exports = {
+    upload, kycDocuments, kycChunk, handleUploadErrors, isAcceptedFile, formatRefusal,
+    MAX_FILE_BYTES, MAX_FILE_MB, MAX_FILES,
+};
