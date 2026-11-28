@@ -1,5 +1,6 @@
 const Vendor = require('../models/Vendor');
 const Notification = require('../models/Notification');
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const { validationResult } = require('express-validator');
 const {
@@ -9,6 +10,7 @@ const {
     PURCHASE_ROLES, FINANCE_ROLES, OPERATIONS_ROLES,
     isValidKycType, DEFAULT_KYC_TYPE, kycTypesForUser, canAccessKycType,
     kycScopeForRequest, kycTypeQuery, canManageVendorCode,
+    seesOnlyOwnKyc, ownKycFilter, ownsKycRecord, canManageAlice, ALICE_MAX_LENGTH,
 } = require('../utils/department');
 
 const { withSignedDocuments } = require('../services/kycService');
@@ -18,9 +20,13 @@ const { withSignedDocuments } = require('../services/kycService');
 // such a user, and otherwise leave the query alone — no other role's response
 // carries a code.
 const VENDOR_CODE_FIELDS = '+vendorCode +vendorCodeAssignedAt +vendorCodeAssignedByName';
-const withVendorCode = (query, user, fields = VENDOR_CODE_FIELDS) =>
-    (canManageVendorCode(user) ? query.select(fields) : query);
-const safeFor = (user) => ({ vendorCode: canManageVendorCode(user) });
+// The Accounts Team's "Alice" reference, loaded only for them
+const ALICE_FIELDS = '+alice +aliceUpdatedAt +aliceUpdatedByName';
+const withVendorCode = (query, user, fields = VENDOR_CODE_FIELDS) => {
+    const q = canManageVendorCode(user) ? query.select(fields) : query;
+    return canManageAlice(user) ? q.select(ALICE_FIELDS) : q;
+};
+const safeFor = (user) => ({ vendorCode: canManageVendorCode(user), alice: canManageAlice(user) });
 const { TOKEN_TTL_DAYS, correctionFieldsFor, MAX_CORRECTION_TEXT } = require('../constants/kycConstants');
 
 // Generating a full KYC link while a correction is open replaces the
@@ -90,12 +96,41 @@ const requestedKycType = (req) => {
  * Operations and counts as Purchase.
  */
 const denyUnlessCanAccessKyc = (req, res, vendor) => {
-    if (canAccessKycType(req.user, vendor?.kycType || DEFAULT_KYC_TYPE)) return false;
-    res.status(403).json({
-        success: false,
-        message: 'This vendor belongs to a KYC workflow your department does not manage.',
-    });
+    if (!canAccessKycType(req.user, vendor?.kycType || DEFAULT_KYC_TYPE)) {
+        res.status(403).json({
+            success: false,
+            message: 'This vendor belongs to a KYC workflow your department does not manage.',
+        });
+        return true;
+    }
+    // An Operations Executive opens only the KYC records they raised
+    if (!ownsKycRecord(req.user, vendor)) {
+        res.status(403).json({
+            success: false,
+            message: 'You can only open KYC records for links you generated.',
+        });
+        return true;
+    }
+    return false;
+};
+
+// Ownership only — for actions whose workflow check is done separately (or not
+// at all) for everyone else, so their behaviour is unchanged for other roles
+const denyUnlessOwnsKyc = (req, res, vendor) => {
+    if (ownsKycRecord(req.user, vendor)) return false;
+    res.status(403).json({ success: false, message: 'You can only open KYC records for links you generated.' });
     return true;
+};
+
+// Fields ownsKycRecord needs, for queries that select a subset
+const OWNER_FIELDS = 'kycSourceUser kycHistory.action kycHistory.byUser';
+
+// Limit a vendor query filter to the caller's own KYC records, when they are
+// restricted to those. Added with $and so it never collides with a search $or.
+const scopeToOwnKyc = (filter, user) => {
+    const own = ownKycFilter(user);
+    if (own) filter.$and = [...(filter.$and || []), own];
+    return filter;
 };
 
 const denyUnlessCanGenerateLink = (req, res, kycType = DEFAULT_KYC_TYPE) => {
@@ -187,6 +222,7 @@ exports.createKycRequest = async (req, res) => {
             if (!vendor || !vendor.isActive) {
                 return res.status(404).json({ success: false, message: 'Vendor not found' });
             }
+            if (denyUnlessOwnsKyc(req, res, vendor)) return;
         } else {
             if (!vendorName) {
                 return res.status(400).json({
@@ -205,6 +241,12 @@ exports.createKycRequest = async (req, res) => {
                 vendorName: new RegExp(`^${escapeRegex(vendorName)}$`, 'i'),
                 ...kycTypeQuery([kycType]),
             });
+            if (existing && !ownsKycRecord(req.user, existing)) {
+                return res.status(409).json({
+                    success: false,
+                    message: `A KYC request for "${vendorName}" already exists in this department. Ask your Operations Manager about it rather than generating another.`,
+                });
+            }
             if (existing) {
                 return res.status(409).json({
                     success: false,
@@ -322,6 +364,7 @@ exports.getVendors = async (req, res) => {
         // Scoped by role AND by the department section being browsed, so the
         // Purchase Department shows Purchase KYC even for Finance and admins.
         Object.assign(filter, kycTypeQuery(kycScopeForRequest(req)));
+        scopeToOwnKyc(filter, req.user);
         if (search && search.trim()) {
             const rx = new RegExp(escapeRegex(search.trim()), 'i');
             filter.$or = [
@@ -329,6 +372,8 @@ exports.getVendors = async (req, res) => {
                 { email: rx }, { phone: rx }, { gstNumber: rx }, { panNumber: rx },
                 // Those who may see Vendor Codes may also search by them
                 ...(canManageVendorCode(req.user) ? [{ vendorCode: rx }] : []),
+                // ...and the Accounts Team by their Alice reference
+                ...(canManageAlice(req.user) ? [{ alice: rx }] : []),
             ];
         }
 
@@ -365,7 +410,7 @@ exports.getVendorStats = async (req, res) => {
 
         // Scoped exactly like the vendor list, so a department's dashboard
         // counts only that department's KYC.
-        const base = Object.assign({ isActive: true }, kycTypeQuery(kycScopeForRequest(req)));
+        const base = scopeToOwnKyc(Object.assign({ isActive: true }, kycTypeQuery(kycScopeForRequest(req))), req.user);
 
         const [byStatus, bySource, byType, total, recentSubmitted, recentReviewed,
             byService, byMaterial, byLocation, byCompanySize, vehicleStats, resubmitted, pendingExpired] = await Promise.all([
@@ -581,7 +626,7 @@ exports.getSavedKycLink = async (req, res) => {
         const vendor = await Vendor.findById(req.params.id)
             .select('vendorName companyName kycToken kycLinkUrl kycType kycStatus '
                 + 'kycSource kycSourceUserName kycTokenGeneratedAt kycTokenExpiresAt '
-                + 'kycLinkSentAt kycSubmittedAt nameIsPlaceholder kycRequestName kycLinkType');
+                + 'kycLinkSentAt kycSubmittedAt nameIsPlaceholder kycRequestName kycLinkType ' + OWNER_FIELDS);
         if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
         if (denyUnlessCanAccessKyc(req, res, vendor)) return;
 
@@ -645,6 +690,7 @@ exports.generateKycLink = async (req, res) => {
     try {
         const vendor = await Vendor.findById(req.params.id);
         if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+        if (denyUnlessOwnsKyc(req, res, vendor)) return;
 
         // Regenerating keeps the vendor on the form they were already on unless
         // the caller explicitly asks for the other one.
@@ -718,6 +764,7 @@ exports.markKycLinkSent = async (req, res) => {
     try {
         const vendor = await Vendor.findById(req.params.id);
         if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+        if (denyUnlessOwnsKyc(req, res, vendor)) return;
         // Checked against the vendor's own workflow, so the Operations team can
         // record sharing an Operations link (the check used to assume Purchase)
         if (denyUnlessCanGenerateLink(req, res, vendor.kycType || DEFAULT_KYC_TYPE)) return;
@@ -940,7 +987,13 @@ exports.requestKycCorrection = async (req, res) => {
             remark: remarks,
             department,
         };
-        await notifyRoles(department === 'operations' ? OPERATIONS_ROLES : PURCHASE_ROLES, payload);
+        await notifyRoles((department === 'operations' ? OPERATIONS_ROLES : PURCHASE_ROLES)
+            .filter((role) => !seesOnlyOwnKyc({ role })), payload);
+        // An Operations Executive hears only about their own vendors
+        const raisedBy = vendor.kycSourceUser && await User.findById(vendor.kycSourceUser).select('_id role isActive');
+        if (raisedBy?.isActive && seesOnlyOwnKyc(raisedBy)) {
+            await notify({ ...payload, forUser: raisedBy._id, forRole: 'none' });
+        }
         await notify({ ...payload, forRole: 'admin' });
 
         res.status(200).json({
@@ -1077,5 +1130,52 @@ exports.generateCorrectionLink = async (req, res) => {
 };
 
 module.exports.publicKycUrl = publicKycUrl;
+// @desc    Set the Accounts Team's "Alice" reference on a vendor (empty clears it)
+// @route   PUT /api/vendors/:id/alice
+// @access  Private (Accounts Team only)
+exports.setAlice = async (req, res) => {
+    try {
+        if (!canManageAlice(req.user)) {
+            return res.status(403).json({ success: false, message: 'Only the Accounts Team can set this field' });
+        }
+        if (!mongoose.isValidObjectId(req.params.id)) {
+            return res.status(404).json({ success: false, message: 'Vendor not found' });
+        }
+        const raw = req.body?.alice;
+        if (raw !== undefined && raw !== null && typeof raw !== 'string') {
+            return res.status(400).json({ success: false, message: 'Alice must be text' });
+        }
+        const value = String(raw ?? '').trim().replace(/\s+/g, ' ');
+        if (value.length > ALICE_MAX_LENGTH) {
+            return res.status(400).json({ success: false, message: `Keep Alice to ${ALICE_MAX_LENGTH} characters or fewer` });
+        }
+
+        // Only these fields are written: the vendor's KYC data, status and
+        // history are untouched, and its "last updated" date stays as it was.
+        const now = new Date();
+        const update = value
+            ? { $set: { alice: value, aliceUpdatedAt: now, aliceUpdatedBy: req.user._id, aliceUpdatedByName: req.user.name } }
+            : { $unset: { alice: '' }, $set: { aliceUpdatedAt: now, aliceUpdatedBy: req.user._id, aliceUpdatedByName: req.user.name } };
+        const vendor = await Vendor.findOneAndUpdate({ _id: req.params.id, isActive: true }, update, {
+            new: true, timestamps: false, projection: 'alice aliceUpdatedAt aliceUpdatedByName',
+        });
+        if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
+
+        res.status(200).json({
+            success: true,
+            message: value ? 'Alice saved' : 'Alice cleared',
+            data: {
+                _id: vendor._id,
+                alice: vendor.alice || '',
+                aliceUpdatedAt: vendor.aliceUpdatedAt,
+                aliceUpdatedByName: vendor.aliceUpdatedByName,
+            },
+        });
+    } catch (error) {
+        console.error('Set Alice error:', error);
+        res.status(500).json({ success: false, message: 'Server error', error: error.message });
+    }
+};
+
 module.exports.notifyRoles = notifyRoles;
 module.exports.TOKEN_TTL_DAYS = TOKEN_TTL_DAYS;

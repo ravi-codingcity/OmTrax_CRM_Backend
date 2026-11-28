@@ -274,6 +274,14 @@ const vendorSchema = new mongoose.Schema({
     // for another department (vendor lists, purchase orders, ...) can carry it.
     // Only the code paths checked with canManageVendorCode ask.
     vendorCode: { type: String, trim: true, select: false },
+    // "Alice" — the Accounts Team's internal Tally / accounting reference.
+    // Hidden by default (select: false): loaded and returned only for the
+    // Accounts Team (canManageAlice). Separate from every KYC field, so no KYC
+    // step, status change or vendor edit reads or overwrites it.
+    alice: { type: String, trim: true, select: false },
+    aliceUpdatedAt: { type: Date, select: false },
+    aliceUpdatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', select: false },
+    aliceUpdatedByName: { type: String, trim: true, select: false },
     // Every code this vendor has ever held, normalised (see vendorCodeKey). The
     // unique index below makes each code belong to ONE vendor for good: it can
     // never be given to another vendor, even after this one's code is changed.
@@ -358,7 +366,7 @@ vendorSchema.methods.logKyc = function (action, actor, extra = {}) {
 // see it (canManageVendorCode: Finance, admin, director).
 // Without it the code is removed even if a query happened to load it, so a
 // response for another department can never carry it.
-vendorSchema.methods.toSafeJSON = function ({ vendorCode = false } = {}) {
+vendorSchema.methods.toSafeJSON = function ({ vendorCode = false, alice = false } = {}) {
     const v = this.toObject();
     // The token is the credential for the public form and is never returned.
     // `hasKycLink` lets the UI offer "Copy KYC Link" without it; the link
@@ -374,6 +382,13 @@ vendorSchema.methods.toSafeJSON = function ({ vendorCode = false } = {}) {
         delete v.vendorCodeAssignedBy;
         delete v.vendorCodeAssignedByName;
         delete v.vendorCodeHistory;
+    }
+    // The Accounts Team's reference never leaves the server for anyone else
+    if (!alice) {
+        delete v.alice;
+        delete v.aliceUpdatedAt;
+        delete v.aliceUpdatedBy;
+        delete v.aliceUpdatedByName;
     }
     return v;
 };

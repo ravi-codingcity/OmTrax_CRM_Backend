@@ -220,6 +220,13 @@ const canReviewKyc = (user) => isAdminLevel(user) || isFinanceUser(user);
 // refused).
 const canManageVendorCode = (user) => isAdminLevel(user) || isFinanceUser(user);
 
+// "Alice" — the Accounts Team's internal Tally / accounting reference on a
+// vendor. Seen and edited by the Accounts Team (Accounts Executive) ONLY:
+// deliberately not Finance Managers, Admin or Director, nor any other role.
+const ACCOUNTS_ROLES = ['accounts_executive'];
+const canManageAlice = (user) => ACCOUNTS_ROLES.includes(user?.role);
+const ALICE_MAX_LENGTH = 100;
+
 // Purchase Orders are owned by the Purchase Manager (and administrators).
 const canManagePurchaseOrders = (user) => isAdminLevel(user) || user?.role === 'purchase_manager';
 
@@ -231,6 +238,49 @@ const canManageRateComparisons = (user) => isAdminLevel(user) || isPurchaseUser(
 // Only the Director (or an Admin, who shares the same authority) may approve,
 // reject or send back a rate comparison. Purchase staff cannot approve their own.
 const canApproveRateComparisons = (user) => isAdminLevel(user);
+
+// --- Own-records-only KYC access --------------------------------------------
+
+// Roles that see only the vendor KYC records they raised themselves — not the
+// whole workflow their department manages. An Operations Executive works their
+// own vendors; the Operations Manager keeps department-wide access.
+const OWN_KYC_ONLY_ROLES = ['operations_executive'];
+const seesOnlyOwnKyc = (user) => OWN_KYC_ONLY_ROLES.includes(user?.role);
+
+// A record is "theirs" when they generated its current KYC link, or any KYC or
+// Correction KYC link recorded in its history (so a later link raised by a
+// colleague does not take their vendor away from them). Always the signed-in
+// user's id from the verified login — never an id sent by the client.
+const OWN_LINK_ACTIONS = ['link_generated', 'correction_link_generated'];
+const userIdOf = (user) => String(user?._id || user?.id || '');
+
+/**
+ * Mongo filter limiting vendors to the caller's own KYC records, or null when
+ * the caller is not restricted. Combine with `$and` (it uses `$or`).
+ */
+const ownKycFilter = (user) => {
+    if (!seesOnlyOwnKyc(user)) return null;
+    const mongoose = require('mongoose');
+    const id = userIdOf(user);
+    if (!mongoose.isValidObjectId(id)) return { _id: { $in: [] } };
+    const oid = new mongoose.Types.ObjectId(id);
+    return {
+        $or: [
+            { kycSourceUser: oid },
+            { kycHistory: { $elemMatch: { action: { $in: OWN_LINK_ACTIONS }, byUser: oid } } },
+        ],
+    };
+};
+
+/** May this user open this vendor record? (needs kycSourceUser + kycHistory loaded) */
+const ownsKycRecord = (user, vendor) => {
+    if (!seesOnlyOwnKyc(user)) return true;
+    const me = userIdOf(user);
+    if (!me || !vendor) return false;
+    const source = vendor.kycSourceUser?._id || vendor.kycSourceUser;
+    if (source && String(source) === me) return true;
+    return (vendor.kycHistory || []).some((h) => OWN_LINK_ACTIONS.includes(h.action) && String(h.byUser) === me);
+};
 
 const isValidDepartment = (d) => DEPARTMENTS.includes(d);
 
@@ -298,7 +348,14 @@ module.exports = {
     canManageVendors,
     canReviewKyc,
     canManageVendorCode,
+    canManageAlice,
+    ACCOUNTS_ROLES,
+    ALICE_MAX_LENGTH,
     canManagePurchaseOrders,
+    OWN_KYC_ONLY_ROLES,
+    seesOnlyOwnKyc,
+    ownKycFilter,
+    ownsKycRecord,
     canManageRateComparisons,
     canApproveRateComparisons,
 };

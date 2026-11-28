@@ -10,7 +10,7 @@
 
 const Vendor = require('../models/Vendor');
 const { signedUrlFor, isConfigured } = require('../services/cloudinaryService');
-const { canViewVendors, canAccessKycType, DEFAULT_KYC_TYPE } = require('../utils/department');
+const { canViewVendors, canAccessKycType, ownsKycRecord, DEFAULT_KYC_TYPE } = require('../utils/department');
 const { DOC_TYPE_LABELS, SIGNED_URL_TTL_SECONDS } = require('../constants/kycConstants');
 
 const denyUnlessCanView = (req, res) => {
@@ -22,6 +22,11 @@ const denyUnlessCanView = (req, res) => {
 // Documents follow the same workflow boundary as the vendor record itself:
 // Purchase staff cannot open an Operations submission's files, or vice versa.
 const denyUnlessCanAccessKyc = (req, res, vendor) => {
+    // An Operations Executive opens only documents of KYCs they raised
+    if (canAccessKycType(req.user, vendor?.kycType || DEFAULT_KYC_TYPE) && !ownsKycRecord(req.user, vendor)) {
+        res.status(403).json({ success: false, message: 'You can only open KYC records for links you generated.' });
+        return true;
+    }
     if (canAccessKycType(req.user, vendor?.kycType || DEFAULT_KYC_TYPE)) return false;
     res.status(403).json({
         success: false,
@@ -37,7 +42,7 @@ exports.listDocuments = async (req, res) => {
     try {
         if (denyUnlessCanView(req, res)) return;
 
-        const vendor = await Vendor.findById(req.params.id).select('vendorName kycDocuments kycStatus kycType');
+        const vendor = await Vendor.findById(req.params.id).select('vendorName kycDocuments kycStatus kycType kycSourceUser kycHistory.action kycHistory.byUser');
         if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
         if (denyUnlessCanAccessKyc(req, res, vendor)) return;
 
@@ -78,7 +83,7 @@ exports.openDocument = async (req, res) => {
     try {
         if (denyUnlessCanView(req, res)) return;
 
-        const vendor = await Vendor.findById(req.params.id).select('kycDocuments kycType');
+        const vendor = await Vendor.findById(req.params.id).select('kycDocuments kycType kycSourceUser kycHistory.action kycHistory.byUser');
         if (!vendor) return res.status(404).json({ success: false, message: 'Vendor not found' });
         if (denyUnlessCanAccessKyc(req, res, vendor)) return;
 

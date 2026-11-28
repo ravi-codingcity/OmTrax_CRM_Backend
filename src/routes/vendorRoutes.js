@@ -23,6 +23,8 @@ router.get('/stats', vendorController.getVendorStats);
 // every other role gets 403)
 router.get('/vendor-codes/check', vendorCodeController.checkVendorCode);
 router.post('/:id/vendor-code', vendorCodeController.assignVendorCode);
+// The Accounts Team's internal "Alice" reference (Accounts Team only)
+router.put('/:id/alice', vendorController.setAlice);
 router.put('/:id/vendor-code', vendorCodeController.changeVendorCode);
 
 // Two independent entry points into the register:
