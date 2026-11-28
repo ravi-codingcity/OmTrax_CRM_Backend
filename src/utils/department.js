@@ -221,10 +221,11 @@ const canReviewKyc = (user) => isAdminLevel(user) || isFinanceUser(user);
 const canManageVendorCode = (user) => isAdminLevel(user) || isFinanceUser(user);
 
 // "Alice" — the Accounts Team's internal Tally / accounting reference on a
-// vendor. Seen and edited by the Accounts Team (Accounts Executive) ONLY:
-// deliberately not Finance Managers, Admin or Director, nor any other role.
+// vendor. Seen and edited by the Accounts Team (Accounts Executive), and by
+// Admin and Director, who hold full CRM authority. Deliberately not Finance
+// Managers, Purchase, Operations, HR or any other role.
 const ACCOUNTS_ROLES = ['accounts_executive'];
-const canManageAlice = (user) => ACCOUNTS_ROLES.includes(user?.role);
+const canManageAlice = (user) => ACCOUNTS_ROLES.includes(user?.role) || isAdminLevel(user);
 const ALICE_MAX_LENGTH = 100;
 
 // Purchase Orders are owned by the Purchase Manager (and administrators).

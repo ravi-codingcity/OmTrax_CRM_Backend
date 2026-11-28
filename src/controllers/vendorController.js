@@ -1132,11 +1132,11 @@ exports.generateCorrectionLink = async (req, res) => {
 module.exports.publicKycUrl = publicKycUrl;
 // @desc    Set the Accounts Team's "Alice" reference on a vendor (empty clears it)
 // @route   PUT /api/vendors/:id/alice
-// @access  Private (Accounts Team only)
+// @access  Private (Accounts Team, Admin, Director)
 exports.setAlice = async (req, res) => {
     try {
         if (!canManageAlice(req.user)) {
-            return res.status(403).json({ success: false, message: 'Only the Accounts Team can set this field' });
+            return res.status(403).json({ success: false, message: 'Only the Accounts Team, Admin or Director can set this field' });
         }
         if (!mongoose.isValidObjectId(req.params.id)) {
             return res.status(404).json({ success: false, message: 'Vendor not found' });

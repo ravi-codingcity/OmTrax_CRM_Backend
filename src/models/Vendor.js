@@ -276,7 +276,7 @@ const vendorSchema = new mongoose.Schema({
     vendorCode: { type: String, trim: true, select: false },
     // "Alice" — the Accounts Team's internal Tally / accounting reference.
     // Hidden by default (select: false): loaded and returned only for the
-    // Accounts Team (canManageAlice). Separate from every KYC field, so no KYC
+    // Accounts Team, Admin and Director (canManageAlice). Separate from every KYC field, so no KYC
     // step, status change or vendor edit reads or overwrites it.
     alice: { type: String, trim: true, select: false },
     aliceUpdatedAt: { type: Date, select: false },
